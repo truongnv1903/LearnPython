@@ -1,0 +1,46 @@
+services:
+  - type: web
+    name: python-school-api
+    runtime: python
+    plan: free
+    region: singapore
+    rootDir: backend
+    buildCommand: python -m pip install --upgrade pip && python -m pip install -r requirements.txt && python -m app.scripts.deploy_database
+    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health/ready
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "60"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ALLOWED_HOSTS
+        value: "*.onrender.com"
+      - key: DEMO_TEACHER_PASSWORD
+        sync: false
+      - key: DEMO_STUDENT_PASSWORD
+        sync: false
+      - key: DB_POOL_SIZE
+        value: "3"
+      - key: DB_MAX_OVERFLOW
+        value: "1"
+      - key: CODE_RUNNER_ENABLED
+        value: "false"
+      - key: CODE_RUNNER_MAX_CONCURRENCY
+        value: "1"
+      - key: CODE_RUNNER_RATE_MAX_REQUESTS
+        value: "20"
+      - key: CODE_RUNNER_RATE_WINDOW_SECONDS
+        value: "60"
+      - key: MAX_REQUEST_BODY_BYTES
+        value: "65536"
+      - key: PRACTICE_ATTEMPT_RETENTION
+        value: "100"
