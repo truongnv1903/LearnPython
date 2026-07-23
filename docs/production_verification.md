@@ -24,6 +24,28 @@ Không đổi trạng thái tổng thể thành `SUCCESS` cho đến khi mọi t
 bên dưới đã đạt. Nếu một phần đã deploy nhưng còn lỗi chức năng, dùng `PARTIAL`
 và ghi lỗi cụ thể.
 
+## Kiểm tra release local ngày 24/07/2026
+
+Các kết quả này chỉ xác nhận source/config local, không thay thế kiểm thử trên
+Internet:
+
+| Kiểm tra | Kết quả |
+|---|---|
+| Repository độc lập | PASS — nhánh local `main`, không còn thuộc repository cha |
+| Backend test | PASS — 8/8 test |
+| Alembic + seed trên database sạch | PASS |
+| Seed chạy lặp lại | PASS — không nhân đôi dữ liệu |
+| Số lượng seed | PASS — 5 level, 50 lesson, 300 example, 400 exercise, 100 source |
+| PostgreSQL migration SQL offline | PASS — driver psycopg và URL percent-encoded được xử lý |
+| Frontend dependency install | PASS — `npm ci` |
+| Frontend TypeScript/build | PASS — `npm run typecheck`, `npm run build` |
+| Bundle scan | PASS — không có URL localhost hoặc password demo |
+| Tracked-file secret scan | PASS — không phát hiện credential production |
+| Docker image build | NOT RUN — môi trường kiểm tra không có Docker daemon/CLI |
+| Live PostgreSQL/Neon | PENDING — chưa có account/database production |
+| GitHub Actions | PENDING — workflow đã tạo nhưng chưa có remote để chạy |
+| Browser production test | PENDING — không có browser/account session |
+
 ## Người xác minh
 
 | Trường | Giá trị |
