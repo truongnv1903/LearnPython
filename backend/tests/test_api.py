@@ -1,8 +1,15 @@
 import json
 import os
 
-os.environ["DATABASE_URL"] = f"sqlite:////private/tmp/python_school_api_tests_{os.getpid()}.db"
+os.environ["DATABASE_URL"] = os.getenv(
+    "API_TEST_DATABASE_URL",
+    f"sqlite:////private/tmp/python_school_api_tests_{os.getpid()}.db",
+)
 os.environ["JWT_SECRET_KEY"] = "test-only-secret"
+os.environ["INITIAL_ADMIN_USERNAME"] = "admin01"
+os.environ["INITIAL_ADMIN_FULL_NAME"] = "Quản trị viên kiểm thử"
+os.environ["INITIAL_ADMIN_PASSWORD"] = "TestAdmin!2026"
+os.environ["INITIAL_ADMIN_EMAIL"] = "admin01@example.test"
 os.environ["DEMO_TEACHER_PASSWORD"] = "TestTeacher!2026"
 os.environ["DEMO_STUDENT_PASSWORD"] = "TestStudent!2026"
 
@@ -39,7 +46,10 @@ def token(username="student01", password="TestStudent!2026"):
 
 
 def auth(username="student01"):
-    password = "TestTeacher!2026" if username == "teacher01" else "TestStudent!2026"
+    password = {
+        "admin01": "TestAdmin!2026",
+        "teacher01": "TestTeacher!2026",
+    }.get(username, "TestStudent!2026")
     return {"Authorization": f"Bearer {token(username, password)}"}
 
 

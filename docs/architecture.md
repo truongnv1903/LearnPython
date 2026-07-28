@@ -1,8 +1,23 @@
 # Kiến trúc
 
 React/Vite gọi REST API FastAPI qua `/api/v1`. FastAPI dùng SQLAlchemy với
-SQLite local hoặc PostgreSQL khi đặt `DATABASE_URL`. JWT xác thực và phân quyền
-hai vai trò `STUDENT`, `TEACHER`.
+SQLite local hoặc PostgreSQL khi đặt `DATABASE_URL`. JWT xác thực và RBAC tập
+trung cho ba vai trò `ADMIN`, `TEACHER`, `STUDENT`. Token chứa
+`token_version`; đổi/reset mật khẩu, đổi vai trò, khóa hoặc xóa mềm tài khoản
+sẽ làm mọi token cũ mất hiệu lực.
+
+## Tài khoản và phạm vi dữ liệu
+
+- `users` lưu danh tính, vai trò, trạng thái khóa, `deleted_at` và phiên bản
+  token; API không bao giờ trả `password_hash`.
+- `teacher_student_assignments` gán mỗi học sinh cho tối đa một giáo viên và
+  lưu tên lớp. Mọi truy vấn danh sách, bài nộp và chấm điểm của giáo viên đều
+  lọc qua bảng này; ID do frontend gửi không quyết định quyền.
+- `account_audit_logs` ghi người thực hiện, tài khoản đích, request ID, IP và
+  ảnh chụp các trường không nhạy cảm trước/sau thay đổi.
+- Xóa tài khoản là xóa mềm để giữ bài làm, điểm, tiến độ và audit log. Admin
+  không thể tự khóa/tự xóa/tự đổi vai trò, và hệ thống bảo vệ Admin hoạt động
+  cuối cùng.
 
 ## Mô hình nội dung
 
@@ -37,4 +52,6 @@ dung lớn. Xóa nguồn qua API là soft delete.
 Bootstrap v2 nâng cấp database prototype theo hướng không mất dữ liệu. Bảng
 submission cũ được giữ ở `legacy_submissions`; bài nộp, điểm, nhận xét và trạng
 thái khóa được chuyển sang homework mới. Migration Alembic `0001` đã được đóng
-băng và `0002` mô tả schema nội dung có cấu trúc.
+băng, `0002` mô tả schema nội dung có cấu trúc, còn `0003` bổ sung RBAC quản
+lý tài khoản, phân công giáo viên–học sinh và audit log mà không đổi vai trò
+của tài khoản cũ.

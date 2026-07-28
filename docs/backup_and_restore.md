@@ -120,7 +120,9 @@ Không đưa kết quả chứa dữ liệu cá nhân vào log công khai.
 Khi database mới đã được kiểm thử:
 
 1. Đặt website ở chế độ bảo trì hoặc dừng thao tác ghi.
-2. Cập nhật `DATABASE_URL` của Render bằng pooled URL của database/branch mới.
+2. Cập nhật `DATABASE_URL` của Render bằng **direct TLS URL** của
+   database/branch mới; hostname không được có `-pooler` với quy trình advisory
+   lock hiện tại.
 3. Redeploy một backend instance.
 4. Kiểm tra `/health`, `/health/ready`, login, đọc bài, submission và grade.
 5. Giữ database cũ ở chế độ chỉ đọc trong thời gian rollback đã định.

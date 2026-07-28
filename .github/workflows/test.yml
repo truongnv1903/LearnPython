@@ -27,7 +27,12 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/python_school_test
+      API_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/python_school_test
       JWT_SECRET_KEY: ci-only-jwt-secret-with-more-than-32-characters
+      INITIAL_ADMIN_USERNAME: admin01
+      INITIAL_ADMIN_FULL_NAME: CI Administrator
+      INITIAL_ADMIN_EMAIL: admin01@example.test
+      INITIAL_ADMIN_PASSWORD: TestAdmin!2026
       DEMO_TEACHER_PASSWORD: TestTeacher!2026
       DEMO_STUDENT_PASSWORD: TestStudent!2026
       ENVIRONMENT: test

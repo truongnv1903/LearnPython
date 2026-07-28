@@ -32,7 +32,7 @@ npm ci
 cd ..
 ```
 
-Tạo ba secret/password khác nhau bằng lệnh sau (chạy ba lần và lưu kết quả ở
+Tạo bốn secret/password khác nhau bằng lệnh sau (chạy bốn lần và lưu kết quả ở
 nơi an toàn):
 
 ```bash
@@ -49,12 +49,17 @@ conda env config vars set -n base \
   CORS_ORIGINS=http://localhost:5173 \
   ALLOWED_HOSTS=localhost,127.0.0.1 \
   ENVIRONMENT=development \
+  INITIAL_ADMIN_USERNAME=admin \
+  INITIAL_ADMIN_FULL_NAME='Quản trị viên hệ thống' \
+  INITIAL_ADMIN_PASSWORD='<MAT_KHAU_ADMIN>' \
   DEMO_TEACHER_PASSWORD='<MAT_KHAU_GIAO_VIEN>' \
-  DEMO_STUDENT_PASSWORD='<MAT_KHAU_HOC_SINH>'
+  DEMO_STUDENT_PASSWORD='<MAT_KHAU_HOC_SINH>' \
+  DEMO_CLASS_NAME='Lớp Python THCS'
 ```
 
-Mỗi password seed phải dài ít nhất 12 ký tự và có chữ hoa, chữ thường, số, ký
-tự đặc biệt. Kích hoạt lại môi trường để nhận biến mới:
+Mỗi password seed phải dài 12–72 byte và có chữ hoa, chữ thường, số, ký tự đặc
+biệt. `INITIAL_ADMIN_EMAIL` là tùy chọn và có thể thêm bằng một lệnh
+`conda env config vars set` riêng. Kích hoạt lại môi trường để nhận biến mới:
 
 ```bash
 conda deactivate
@@ -68,6 +73,19 @@ web server:
 cd backend
 alembic upgrade head
 python -m app.scripts.seed_database
+```
+
+Migration không tự nâng quyền bất kỳ tài khoản cũ nào. Nếu muốn tạo Admin đầu
+tiên tách khỏi bước seed, chạy `python -m app.scripts.create_initial_admin`
+sau migration; lệnh sẽ lấy thông tin từ các biến `INITIAL_ADMIN_*` hoặc hỏi
+trực tiếp trong terminal và không hiển thị mật khẩu. Sau khi Admin đầu tiên đã
+được tạo thành công, có thể xóa password bootstrap khỏi Conda rồi kích hoạt lại
+môi trường:
+
+```bash
+conda env config vars unset -n base INITIAL_ADMIN_PASSWORD
+conda deactivate
+conda activate base
 ```
 
 Chạy backend:
@@ -88,8 +106,8 @@ npm run dev
 - Swagger: `http://localhost:8000/docs`
 - Readiness: `http://localhost:8000/health/ready`
 
-Username seed là `teacher01`, `student01` và `student02`; password chính là các
-giá trị đã lưu trong Conda, không được hardcode trong source.
+Username seed là `admin`, `teacher01`, `student01` và `student02`; password
+chính là các giá trị đã lưu trong Conda, không được hardcode trong source.
 
 ## Kiểm tra
 
@@ -118,16 +136,51 @@ npm run build
 GitHub Actions cũng chạy migration và seed thử trên PostgreSQL 16, backend
 tests, kiểm tra nội dung, typecheck và frontend build.
 
-## Triển khai
+## Production Deployment
 
-Kiến trúc miễn phí được chuẩn bị là Vercel Hobby (frontend), Render Free
-(backend) và Neon Free (PostgreSQL). Xem hướng dẫn từng bước tại
-[docs/deployment.md](docs/deployment.md), quy trình backup tại
-[docs/backup_and_restore.md](docs/backup_and_restore.md) và các giới hạn tại
-[docs/free_tier_limitations.md](docs/free_tier_limitations.md).
+### Frontend
 
-Không ghi URL public vào tài liệu cho đến khi deployment thật sự thành công.
-Không commit secret, password, connection string production hoặc file database.
+- Platform: GitHub Pages.
+- URL: **Chưa triển khai hoặc chưa xác minh.**
+- CI/CD: `.github/workflows/deploy-frontend-pages.yml` build và deploy khi
+  frontend/workflow được push lên `main`, hoặc khi chạy thủ công.
+
+### Backend
+
+- Platform: Render Web Service.
+- URL: **Chưa triển khai hoặc chưa xác minh.**
+- Health check: **Chưa có URL production để xác minh** (`/health/ready`).
+
+### Database
+
+- Platform: Neon PostgreSQL.
+- Kết nối: direct TLS URL trong Render secret store; không dùng SQLite hoặc
+  Neon `-pooler` cho quy trình advisory-lock/migration hiện tại.
+- Trạng thái: **Chưa tạo hoặc chưa xác minh production database.**
+
+### Deployment
+
+Frontend sẽ tự động deploy bằng GitHub Actions sau khi repository có remote,
+Pages source được chọn là **GitHub Actions** và repository variable
+`VITE_API_BASE_URL` chứa URL Render HTTPS kèm `/api/v1`. Backend deploy bằng
+Render Blueprint trong `render.yaml`; migration và seed chạy trước khi service
+khởi động.
+
+Môi trường hiện tại không có Git remote hoặc phiên đăng nhập GitHub/Render/Neon,
+vì vậy chưa có URL thật và không tuyên bố deployment đã thành công. Không commit
+secret, password, connection string production, database hoặc backup.
+
+Xem:
+
+- [Phân tích kiến trúc triển khai](docs/Deployment_Architecture_Analysis.md)
+- [Triển khai frontend GitHub Pages](docs/GitHub_Pages_Frontend_Deployment.md)
+- [Triển khai backend](docs/Backend_Deployment.md)
+- [Biến môi trường production](docs/Production_Environment_Variables.md)
+- [Xác minh production](docs/Production_Verification.md)
+- [Xử lý sự cố deployment](docs/Deployment_Troubleshooting.md)
+- [Trạng thái tiếp tục triển khai](docs/Deployment_Continuation_Status.md)
+- [Backup và restore](docs/backup_and_restore.md)
+- [Giới hạn free tier](docs/free_tier_limitations.md)
 
 ## Tài liệu
 
@@ -136,3 +189,8 @@ Không commit secret, password, connection string production hoặc file databas
 - [Bản đồ chương trình](docs/curriculum_map.md)
 - [Hướng dẫn học sinh](docs/student_guide.md)
 - [Hướng dẫn giáo viên](docs/teacher_guide.md)
+- [Phân tích phân quyền tài khoản](docs/Account_Permission_Analysis.md)
+- [Ma trận quyền tài khoản](docs/Account_Permission_Matrix.md)
+- [Triển khai quản lý tài khoản](docs/Account_Management_Implementation.md)
+- [API quản lý tài khoản](docs/Account_Management_API.md)
+- [Báo cáo kiểm thử tài khoản](docs/Account_Management_Test_Report.md)

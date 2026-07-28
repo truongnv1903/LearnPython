@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import json
 import logging
 import os
@@ -14,11 +14,8 @@ from typing import Annotated, Optional
 from urllib.parse import urlparse
 from uuid import uuid4
 
-import bcrypt
-import jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -26,6 +23,19 @@ from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.responses import JSONResponse
 
+from .account_management import create_initial_admin, router as account_router
+from .auth import (
+    DB,
+    JWT_SECRET,
+    Student,
+    Teacher,
+    current_user,
+    hash_password,
+    is_strong_password,
+    token_for,
+    verify_password,
+)
+from .authorization import managed_student_ids_query
 from .course_content import (
     COURSE,
     CONTENT_VERSION,
@@ -38,7 +48,15 @@ from .course_content import (
     build_sources,
     build_theory,
 )
-from .database import IS_SQLITE, SessionLocal, engine
+from .database import (
+    DATABASE_HOST,
+    DATABASE_SSLMODE,
+    IS_NEON_POOLER,
+    IS_POSTGRES,
+    IS_SQLITE,
+    SessionLocal,
+    engine,
+)
 from .models import (
     Base,
     ContentStatus,
@@ -57,6 +75,7 @@ from .models import (
     SourceType,
     Submission,
     SubmissionStatus,
+    TeacherStudentAssignment,
     User,
     utc_now,
 )
@@ -65,11 +84,8 @@ from .source_checker import ALLOWED_SOURCE_DOMAINS, check_source_url
 
 
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
-SECRET = os.getenv("JWT_SECRET_KEY", "development-only-change-me")
-EXPIRES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
-ALEMBIC_HEAD = "0002_structured_course_content"
+ALEMBIC_HEAD = "0003_account_management_rbac"
 logger = logging.getLogger("uvicorn.error")
-bearer = HTTPBearer()
 
 login_attempts: dict[str, deque[float]] = defaultdict(deque)
 login_attempts_lock = Lock()
@@ -84,17 +100,67 @@ code_runner_slots = BoundedSemaphore(
 
 
 def _csv_env(name: str, fallback: str) -> list[str]:
-    return [
-        value.strip()
-        for value in os.getenv(name, fallback).split(",")
-        if value.strip()
-    ]
+    return list(
+        dict.fromkeys(
+            value.strip()
+            for value in os.getenv(name, fallback).split(",")
+            if value.strip()
+        )
+    )
 
 
-CORS_ORIGINS = _csv_env(
-    "CORS_ORIGINS",
-    os.getenv("FRONTEND_URL", "http://localhost:5173"),
-)
+def _normalize_origin(value: str) -> str:
+    """Canonicalize a browser origin without accepting a URL path."""
+    return value.rstrip("/")
+
+
+def _is_https_origin(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname is not None
+        and parsed.username is None
+        and parsed.password is None
+        and parsed.path in {"", "/"}
+        and not parsed.params
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.hostname not in {"localhost", "127.0.0.1"}
+    )
+
+
+def _is_valid_allowed_host(value: str) -> bool:
+    """Accept a hostname or a leading wildcard hostname, never a URL/path."""
+    candidate = value[2:] if value.startswith("*.") else value
+    return (
+        bool(candidate)
+        and "://" not in value
+        and "/" not in value
+        and "?" not in value
+        and "#" not in value
+        and "*" not in candidate
+        and all(
+            part
+            and part.strip() == part
+            and not part.startswith("-")
+            and not part.endswith("-")
+            and all(char.isalnum() or char == "-" for char in part)
+            for part in candidate.split(".")
+        )
+    )
+
+
+CORS_ORIGINS = [
+    _normalize_origin(origin)
+    for origin in _csv_env(
+        "CORS_ORIGINS",
+        os.getenv("FRONTEND_URL", "http://localhost:5173"),
+    )
+]
 ALLOWED_HOSTS = _csv_env(
     "ALLOWED_HOSTS",
     "localhost,127.0.0.1,testserver",
@@ -106,25 +172,35 @@ def validate_production_settings() -> None:
     if ENVIRONMENT != "production":
         return
     errors: list[str] = []
-    if IS_SQLITE:
+    if not IS_POSTGRES:
         errors.append("DATABASE_URL phải là PostgreSQL trong production.")
-    if len(SECRET) < 32 or SECRET in {
+    if DATABASE_HOST in {"", "localhost", "127.0.0.1", "::1"}:
+        errors.append("DATABASE_URL production không được trỏ tới database cục bộ.")
+    if IS_NEON_POOLER:
+        errors.append(
+            "DATABASE_URL phải dùng Neon direct endpoint, không dùng hostname "
+            "có '-pooler' vì deploy migration dùng session advisory lock."
+        )
+    if IS_POSTGRES and DATABASE_SSLMODE not in {"require", "verify-ca", "verify-full"}:
+        errors.append("DATABASE_URL production phải bật TLS bằng sslmode=require.")
+    if len(JWT_SECRET) < 32 or JWT_SECRET in {
         "development-only-change-me",
         "generate-a-random-secret-with-at-least-32-characters",
     }:
         errors.append("JWT_SECRET_KEY phải là chuỗi bí mật ngẫu nhiên tối thiểu 32 ký tự.")
     if not CORS_ORIGINS or any(
-        origin == "*"
-        or not origin.startswith("https://")
-        or "localhost" in origin
-        or "127.0.0.1" in origin
+        origin == "*" or not _is_https_origin(origin)
         for origin in CORS_ORIGINS
     ):
-        errors.append("CORS_ORIGINS chỉ được chứa origin HTTPS production cụ thể.")
+        errors.append(
+            "CORS_ORIGINS chỉ được chứa origin HTTPS production cụ thể, "
+            "không kèm path/query/fragment."
+        )
     local_hosts = {"localhost", "127.0.0.1", "testserver"}
     if (
         not ALLOWED_HOSTS
         or "*" in ALLOWED_HOSTS
+        or any(not _is_valid_allowed_host(host) for host in ALLOWED_HOSTS)
         or not any(host not in local_hosts for host in ALLOWED_HOSTS)
     ):
         errors.append(
@@ -171,30 +247,6 @@ def record_login_failure(key: str) -> None:
 def clear_login_failures(key: str) -> None:
     with login_attempts_lock:
         login_attempts.pop(key, None)
-
-
-def is_strong_seed_password(value: str) -> bool:
-    return (
-        len(value) >= 12
-        and any(char.islower() for char in value)
-        and any(char.isupper() for char in value)
-        and any(char.isdigit() for char in value)
-        and any(not char.isalnum() for char in value)
-        and not value.lower().startswith(("set-", "replace-", "change-"))
-    )
-
-
-def hash_password(value: str) -> str:
-    return bcrypt.hashpw(value.encode("utf-8"), bcrypt.gensalt()).decode("ascii")
-
-
-def verify_password(value: str, password_hash: str) -> bool:
-    try:
-        return bcrypt.checkpw(
-            value.encode("utf-8"), password_hash.encode("ascii")
-        )
-    except (UnicodeError, ValueError):
-        return False
 
 
 def run_student_code(source_code: str, sample_input: str):
@@ -286,57 +338,6 @@ class LessonStatusIn(StrictModel):
     content_status: ContentStatus
 
 
-def db_session():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-DB = Annotated[Session, Depends(db_session)]
-
-
-def token_for(user: User) -> str:
-    return jwt.encode(
-        {
-            "sub": str(user.id),
-            "role": user.role,
-            "exp": datetime.now(timezone.utc) + timedelta(minutes=EXPIRES),
-        },
-        SECRET,
-        algorithm="HS256",
-    )
-
-
-def current_user(
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(bearer)], db: DB
-) -> User:
-    try:
-        payload = jwt.decode(credentials.credentials, SECRET, algorithms=["HS256"])
-        user = db.get(User, int(payload["sub"]))
-    except Exception as exc:
-        raise HTTPException(
-            401, "Phiên đăng nhập không hợp lệ hoặc đã hết hạn."
-        ) from exc
-    if not user or not user.is_active:
-        raise HTTPException(401, "Tài khoản không khả dụng.")
-    return user
-
-
-def require(role: Role):
-    def check(user: Annotated[User, Depends(current_user)]) -> User:
-        if user.role != role.value:
-            raise HTTPException(403, "Bạn không có quyền truy cập khu vực này.")
-        return user
-
-    return check
-
-
-Student = Annotated[User, Depends(require(Role.STUDENT))]
-Teacher = Annotated[User, Depends(require(Role.TEACHER))]
-
-
 def _json_list(value: str) -> list[str]:
     try:
         parsed = json.loads(value)
@@ -390,6 +391,8 @@ def _require_lesson_access(
             raise HTTPException(404, "Bài học chưa được xuất bản.")
         if not is_unlocked(db, user.id, lesson):
             raise HTTPException(403, "Hãy hoàn thành bài ngay trước đó trong level.")
+    elif user.role != Role.TEACHER.value:
+        raise HTTPException(403, "Vai trò này không có quyền truy cập nội dung học.")
     return lesson
 
 
@@ -611,6 +614,30 @@ def seed() -> None:
     """Idempotently install the authored v2 curriculum without overwriting reviews."""
     db = SessionLocal()
     try:
+        if db.scalar(
+            select(User.id).where(
+                User.role == Role.ADMIN.value,
+                User.deleted_at.is_(None),
+            )
+        ) is None:
+            admin_username = os.getenv("INITIAL_ADMIN_USERNAME", "")
+            admin_full_name = os.getenv("INITIAL_ADMIN_FULL_NAME", "")
+            admin_password = os.getenv("INITIAL_ADMIN_PASSWORD", "")
+            if not admin_username or not admin_full_name or not admin_password:
+                raise RuntimeError(
+                    "Database chưa có Admin. Hãy chạy "
+                    "`python -m app.scripts.create_initial_admin` để tạo Admin "
+                    "tương tác, hoặc đặt INITIAL_ADMIN_USERNAME, "
+                    "INITIAL_ADMIN_FULL_NAME và INITIAL_ADMIN_PASSWORD trước khi seed."
+                )
+            create_initial_admin(
+                db,
+                username=admin_username,
+                full_name=admin_full_name,
+                password=admin_password,
+                email=os.getenv("INITIAL_ADMIN_EMAIL") or None,
+            )
+
         user_specs = [
             (
                 "teacher01",
@@ -634,7 +661,7 @@ def seed() -> None:
         for username, full_name, role, password_variable in user_specs:
             if not db.scalar(select(User).where(User.username == username)):
                 password = os.getenv(password_variable, "")
-                if not is_strong_seed_password(password):
+                if not is_strong_password(password):
                     raise RuntimeError(
                         f"{password_variable} phải có ít nhất 12 ký tự, gồm chữ "
                         "hoa, chữ thường, số và ký tự đặc biệt trước khi seed."
@@ -649,6 +676,24 @@ def seed() -> None:
                 )
         db.flush()
         teacher = db.scalar(select(User).where(User.username == "teacher01"))
+        for demo_student_username in ("student01", "student02"):
+            demo_student = db.scalar(
+                select(User).where(User.username == demo_student_username)
+            )
+            if demo_student and not db.scalar(
+                select(TeacherStudentAssignment).where(
+                    TeacherStudentAssignment.student_id == demo_student.id
+                )
+            ):
+                db.add(
+                    TeacherStudentAssignment(
+                        teacher_id=teacher.id,
+                        student_id=demo_student.id,
+                        class_name=os.getenv(
+                            "DEMO_CLASS_NAME", "Lớp Python THCS"
+                        ),
+                    )
+                )
         now = utc_now()
 
         for level_number, (level_title, specs) in enumerate(COURSE, 1):
@@ -892,6 +937,8 @@ def verify_database_ready() -> None:
         "lesson_sources",
         "practice_attempts",
         "submissions",
+        "teacher_student_assignments",
+        "account_audit_logs",
     }
     with engine.connect() as connection:
         connection.execute(text("SELECT 1"))
@@ -911,6 +958,19 @@ def verify_database_ready() -> None:
             raise RuntimeError(
                 f"Database chưa ở Alembic head {ALEMBIC_HEAD}; "
                 f"revision hiện tại: {sorted(revisions) or ['trống']}."
+            )
+
+
+def verify_database_connection() -> None:
+    """Lightweight runtime readiness check after startup validated the schema."""
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
+        revision = connection.scalar(
+            text("SELECT version_num FROM alembic_version")
+        )
+        if revision != ALEMBIC_HEAD:
+            raise RuntimeError(
+                f"Database revision không khớp; cần {ALEMBIC_HEAD}."
             )
 
 
@@ -935,6 +995,7 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+app.include_router(account_router)
 
 
 @app.middleware("http")
@@ -1002,7 +1063,7 @@ def health():
 @app.get("/health/ready")
 def readiness():
     try:
-        verify_database_ready()
+        verify_database_connection()
     except (RuntimeError, SQLAlchemyError):
         logger.exception("Readiness check thất bại")
         raise HTTPException(503, "Database chưa sẵn sàng.")
@@ -1017,10 +1078,14 @@ def readiness():
 def login(data: LoginIn, request: Request, db: DB):
     rate_limit_key = _login_key(request, data.username)
     check_login_rate_limit(rate_limit_key)
-    user = db.scalar(select(User).where(User.username == data.username))
+    normalized_username = data.username.strip().lower()
+    user = db.scalar(
+        select(User).where(func.lower(User.username) == normalized_username)
+    )
     if (
         not user
         or not user.is_active
+        or user.deleted_at is not None
         or not verify_password(data.password, user.password_hash)
     ):
         record_login_failure(rate_limit_key)
@@ -1034,6 +1099,10 @@ def login(data: LoginIn, request: Request, db: DB):
             "username": user.username,
             "full_name": user.full_name,
             "role": user.role,
+            "email": user.email,
+            "phone": user.phone,
+            "avatar_url": user.avatar_url,
+            "must_change_password": user.must_change_password,
         },
     }
 
@@ -1045,6 +1114,10 @@ def me(user: Annotated[User, Depends(current_user)]):
         "username": user.username,
         "full_name": user.full_name,
         "role": user.role,
+        "email": user.email,
+        "phone": user.phone,
+        "avatar_url": user.avatar_url,
+        "must_change_password": user.must_change_password,
     }
 
 
@@ -1075,6 +1148,8 @@ def levels(db: DB):
 def level_lessons(
     level_id: int, db: DB, user: Annotated[User, Depends(current_user)]
 ):
+    if user.role not in {Role.STUDENT.value, Role.TEACHER.value}:
+        raise HTTPException(403, "Vai trò này không có quyền truy cập nội dung học.")
     query = select(Lesson).where(Lesson.level_id == level_id)
     if user.role == Role.STUDENT.value:
         query = query.where(
@@ -1467,11 +1542,21 @@ def student_submissions(
 
 @app.get("/api/v1/teacher/dashboard")
 def teacher_dashboard(db: DB, user: Teacher):
+    managed_student_ids = managed_student_ids_query(user.id)
     students = (
-        db.scalar(select(func.count(User.id)).where(User.role == Role.STUDENT.value))
+        db.scalar(
+            select(func.count(User.id)).where(
+                User.id.in_(managed_student_ids),
+                User.role == Role.STUDENT.value,
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+            )
+        )
         or 0
     )
-    submissions = db.scalars(select(Submission)).all()
+    submissions = db.scalars(
+        select(Submission).where(Submission.student_id.in_(managed_student_ids))
+    ).all()
     grades = [item.score for item in submissions if item.score is not None]
     incomplete_sources = (
         db.scalar(
@@ -1502,7 +1587,11 @@ def teacher_dashboard(db: DB, user: Teacher):
 def teacher_students(db: DB, user: Teacher):
     result = []
     for student in db.scalars(
-        select(User).where(User.role == Role.STUDENT.value)
+        select(User).where(
+            User.id.in_(managed_student_ids_query(user.id)),
+            User.role == Role.STUDENT.value,
+            User.deleted_at.is_(None),
+        )
     ).all():
         submissions = db.scalars(
             select(Submission).where(Submission.student_id == student.id)
@@ -1513,6 +1602,13 @@ def teacher_students(db: DB, user: Teacher):
                 "id": student.id,
                 "full_name": student.full_name,
                 "username": student.username,
+                "is_active": student.is_active,
+                "class_name": db.scalar(
+                    select(TeacherStudentAssignment.class_name).where(
+                        TeacherStudentAssignment.student_id == student.id,
+                        TeacherStudentAssignment.teacher_id == user.id,
+                    )
+                ),
                 "submitted": len(submissions),
                 "average_score": round(sum(scores) / len(scores), 1)
                 if scores
@@ -1530,7 +1626,9 @@ def teacher_submissions(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
-    query = select(Submission)
+    query = select(Submission).where(
+        Submission.student_id.in_(managed_student_ids_query(user.id))
+    )
     if status_filter:
         query = query.where(Submission.status == status_filter)
     query = (
@@ -1553,7 +1651,12 @@ def teacher_submissions(
 def grade_submission(
     submission_id: int, data: GradeIn, db: DB, user: Teacher
 ):
-    submission = db.get(Submission, submission_id)
+    submission = db.scalar(
+        select(Submission).where(
+            Submission.id == submission_id,
+            Submission.student_id.in_(managed_student_ids_query(user.id)),
+        )
+    )
     if not submission:
         raise HTTPException(404, "Không tìm thấy bài nộp.")
     if submission.is_grade_locked:

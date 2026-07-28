@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import sessionmaker
 
 
@@ -19,9 +19,15 @@ def normalize_database_url(value: str) -> str:
 
 
 DATABASE_URL = normalize_database_url(
-    os.getenv("DATABASE_URL", "sqlite:///./python_school.db")
+    os.getenv("DATABASE_URL", "sqlite:///./python_school.db").strip()
 )
+DATABASE_INFO = make_url(DATABASE_URL)
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
+IS_POSTGRES = DATABASE_INFO.get_backend_name() == "postgresql"
+DATABASE_HOST = (DATABASE_INFO.host or "").lower()
+IS_NEON = DATABASE_HOST.endswith(".neon.tech")
+IS_NEON_POOLER = IS_NEON and "-pooler." in DATABASE_HOST
+DATABASE_SSLMODE = str(DATABASE_INFO.query.get("sslmode", "")).lower()
 
 engine_options: dict[str, object] = {
     "pool_pre_ping": True,
@@ -30,13 +36,23 @@ engine_options: dict[str, object] = {
 if IS_SQLITE:
     engine_options["connect_args"] = {"check_same_thread": False}
 else:
-    # Neon recommends pooled connections for server workloads. Keep this pool
-    # deliberately small so a free database is not exhausted by one web service.
+    # Production uses Neon's direct TLS endpoint. SQLAlchemy owns the small
+    # application-side pool; this also keeps session advisory locks used during
+    # deployment away from PgBouncer transaction-pooling semantics.
     engine_options |= {
         "pool_size": int(os.getenv("DB_POOL_SIZE", "5")),
         "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "2")),
         "pool_recycle": int(os.getenv("DB_POOL_RECYCLE_SECONDS", "300")),
         "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT_SECONDS", "10")),
+        "pool_use_lifo": True,
+        "connect_args": {
+            "connect_timeout": int(
+                os.getenv("DB_CONNECT_TIMEOUT_SECONDS", "10")
+            ),
+            "application_name": os.getenv(
+                "DB_APPLICATION_NAME", "python-school-api"
+            ),
+        },
     }
 
 engine: Engine = create_engine(DATABASE_URL, **engine_options)

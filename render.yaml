@@ -5,8 +5,10 @@ services:
     plan: free
     region: singapore
     rootDir: backend
+    # Render Free has no pre-deploy command, so the build step serializes
+    # Alembic + seed with a PostgreSQL advisory lock before the new release starts.
     buildCommand: python -m pip install --upgrade pip && python -m pip install -r requirements.txt && python -m app.scripts.deploy_database
-    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    startCommand: exec python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1 --no-server-header --timeout-keep-alive 5
     healthCheckPath: /health/ready
     autoDeployTrigger: checksPass
     envVars:
@@ -15,6 +17,7 @@ services:
       - key: ENVIRONMENT
         value: production
       - key: DATABASE_URL
+        # Neon direct TLS URL only (hostname must not contain "-pooler").
         sync: false
       - key: JWT_SECRET_KEY
         generateValue: true
@@ -23,15 +26,32 @@ services:
       - key: CORS_ORIGINS
         sync: false
       - key: ALLOWED_HOSTS
-        value: "*.onrender.com"
+        # Exact Render hostname only, entered after the service name is chosen.
+        sync: false
+      - key: INITIAL_ADMIN_USERNAME
+        sync: false
+      - key: INITIAL_ADMIN_FULL_NAME
+        sync: false
+      - key: INITIAL_ADMIN_PASSWORD
+        sync: false
       - key: DEMO_TEACHER_PASSWORD
         sync: false
       - key: DEMO_STUDENT_PASSWORD
         sync: false
+      - key: DEMO_CLASS_NAME
+        value: "Lớp Python THCS"
       - key: DB_POOL_SIZE
         value: "3"
       - key: DB_MAX_OVERFLOW
         value: "1"
+      - key: DB_POOL_RECYCLE_SECONDS
+        value: "300"
+      - key: DB_POOL_TIMEOUT_SECONDS
+        value: "10"
+      - key: DB_CONNECT_TIMEOUT_SECONDS
+        value: "10"
+      - key: DB_APPLICATION_NAME
+        value: "python-school-api"
       - key: CODE_RUNNER_ENABLED
         value: "false"
       - key: CODE_RUNNER_MAX_CONCURRENCY

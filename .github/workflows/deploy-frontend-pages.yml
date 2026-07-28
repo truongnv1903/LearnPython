@@ -1,0 +1,111 @@
+name: Deploy frontend to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "frontend/**"
+      - ".github/workflows/deploy-frontend-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Validate production configuration
+        env:
+          API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        shell: bash
+        run: |
+          if [[ -z "${API_BASE_URL}" ]]; then
+            echo "::error::Repository variable VITE_API_BASE_URL is required."
+            exit 1
+          fi
+          if [[ "${API_BASE_URL}" != https://* ]]; then
+            echo "::error::VITE_API_BASE_URL must use HTTPS."
+            exit 1
+          fi
+          if [[ "${API_BASE_URL}" == *localhost* || "${API_BASE_URL}" == *127.0.0.1* ]]; then
+            echo "::error::VITE_API_BASE_URL must point to the public production backend."
+            exit 1
+          fi
+          normalized_api_url="${API_BASE_URL%/}"
+          if [[ "${normalized_api_url}" != */api/v1 ]]; then
+            echo "::error::VITE_API_BASE_URL must include the backend /api/v1 prefix."
+            exit 1
+          fi
+
+          repository_name="${GITHUB_REPOSITORY#*/}"
+          owner_name="${GITHUB_REPOSITORY_OWNER,,}"
+          if [[ "${repository_name,,}" == "${owner_name}.github.io" ]]; then
+            app_base_path="/"
+          else
+            app_base_path="/${repository_name}/"
+          fi
+          echo "VITE_APP_BASE_PATH=${app_base_path}" >> "${GITHUB_ENV}"
+          echo "GitHub Pages base path: ${app_base_path}"
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint when available
+        working-directory: frontend
+        run: npm run lint --if-present
+
+      - name: Type-check
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Run unit tests when available
+        working-directory: frontend
+        run: npm test --if-present
+
+      - name: Build production frontend
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: npm run build
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

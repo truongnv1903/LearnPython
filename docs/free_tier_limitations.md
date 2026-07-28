@@ -1,32 +1,34 @@
 # Giới hạn dịch vụ miễn phí
 
-Thông tin dưới đây được đối chiếu với tài liệu chính thức ngày **24/07/2026**.
+Thông tin dưới đây được đối chiếu với tài liệu chính thức ngày **29/07/2026**.
 Quota và chính sách có thể thay đổi; phải kiểm tra lại trước khi mở lớp hoặc mỗi
 học kỳ. Stack này phù hợp demo/website giáo dục phi thương mại quy mô nhỏ, không
 có SLA và không nên mô tả là production-grade.
 
-## Vercel Hobby — frontend
+## GitHub Pages — frontend
 
-Vercel Hobby vẫn có giá 0 USD nhưng chỉ cho mục đích cá nhân, phi thương mại.
-Tại thời điểm kiểm tra:
+GitHub Pages là static hosting; frontend Vite phù hợp về mặt kỹ thuật sau khi
+build thành `frontend/dist`. Tại thời điểm kiểm tra:
 
-- 100 GB Fast Data Transfer;
-- 6.000 build minutes;
-- tối đa 200 project và 100 deploy mỗi ngày;
-- không mua thêm usage trên Hobby; project/team có thể bị pause khi vượt quota;
-- repository thuộc GitHub Organization không kết nối được trên Hobby; dùng
-  repository thuộc tài khoản cá nhân nếu giữ gói này;
-- mỗi deployment có subdomain Vercel và TLS do nền tảng quản lý.
+- site/repository được khuyến nghị không vượt 1 GB;
+- một deployment bị timeout sau 10 phút;
+- soft bandwidth limit là 100 GB/tháng;
+- GitHub có thể rate-limit hoặc tạm dừng site vượt quota;
+- GitHub Free hỗ trợ Pages cho public repository; private repository cần gói
+  hỗ trợ tương ứng;
+- Pages site là công khai, kể cả khi source repository dùng plan hỗ trợ private;
+- Pages không chạy FastAPI/Python và không phải nơi lưu database hoặc secret.
 
-Frontend Vite tĩnh của dự án phù hợp về mặt kỹ thuật. Nếu website thu phí, quảng
-cáo hoặc được vận hành như dịch vụ thương mại, phải xem lại điều kiện gói.
+GitHub còn nêu Pages không nên dùng cho giao dịch nhạy cảm như gửi password.
+Ứng dụng này có login, nên kiến trúc bắt buộc Pages chỉ phù hợp demo/nhóm giáo
+dục tin cậy cho đến khi chủ sở hữu đánh giá điều khoản, quyền riêng tư và chọn
+static host phù hợp hơn cho dữ liệu học sinh thật.
 
 Nguồn chính thức:
 
-- [Vercel Hobby](https://vercel.com/docs/plans/hobby)
-- [Vercel limits](https://vercel.com/docs/limits)
-- [Vercel pricing](https://vercel.com/pricing)
-- [Vercel domains](https://vercel.com/docs/domains/working-with-domains)
+- [GitHub Pages là gì](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages)
+- [GitHub Pages limits](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)
+- [GitHub Pages visibility](https://docs.github.com/en/pages/getting-started-with-github-pages/changing-the-visibility-of-your-github-pages-site)
 
 ## Render Free Web Service — backend
 
@@ -74,15 +76,19 @@ thời điểm kiểm tra:
 - restore/time travel tối đa 6 giờ hoặc 1 GB thay đổi;
 - metrics/logs được giữ 1 ngày.
 
-Dùng pooled connection string cho SQLAlchemy runtime để hạn chế số kết nối.
-Dùng direct connection cho Alembic, `pg_dump` và `pg_restore`. Cold start của
-Neon có thể cộng thêm độ trễ vào cold start Render. Traffic public giữa Render
-và Neon cũng góp vào quota outbound/egress tương ứng.
+Dự án hiện phải dùng **direct TLS connection string** cho cả SQLAlchemy runtime,
+Alembic, `pg_dump` và `pg_restore`. Quy trình deploy giữ PostgreSQL advisory
+lock theo session; Neon PgBouncer transaction pooling không bảo toàn session
+state. Pool ứng dụng đã giới hạn ở `3 + 1` và Uvicorn chạy một worker. Chỉ chuyển
+sang pooled runtime sau khi tách và kiểm thử `DATABASE_MIGRATION_URL` direct.
+Cold start của Neon có thể cộng thêm độ trễ vào cold start Render. Traffic public
+giữa Render và Neon cũng góp vào quota outbound/egress tương ứng.
 
 Nguồn chính thức:
 
 - [Neon pricing](https://neon.com/pricing)
 - [Neon project limit changelog](https://neon.com/docs/changelog/2025-12-19)
+- [Neon connection pooling](https://neon.com/docs/connect/connection-pooling)
 
 ## Rủi ro vận hành chung
 

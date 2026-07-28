@@ -4,13 +4,85 @@ import './style.css';
 
 const configuredApi = import.meta.env.VITE_API_BASE_URL?.trim();
 const API = (configuredApi || (import.meta.env.DEV ? 'http://localhost:8000/api/v1' : '')).replace(/\/+$/, '');
+const APP_BASE_PATH = import.meta.env.BASE_URL;
 const REQUEST_TIMEOUT_MS = 60_000;
+
+function normalizeAppRoute(value: string): string {
+  const path = value.trim().split('?')[0].replace(/^\/+|\/+$/g, '');
+  return path ? `/${path}` : '/';
+}
+
+function currentAppRoute(): string {
+  return normalizeAppRoute(window.location.hash.replace(/^#/, ''));
+}
+
+function appHref(path = '/'): string {
+  return `${APP_BASE_PATH}#${normalizeAppRoute(path)}`;
+}
+
+function navigateApp(path: string, replace = false): void {
+  const route = normalizeAppRoute(path);
+  if (currentAppRoute() === route) return;
+  if (replace) {
+    window.history.replaceState(null, '', appHref(route));
+    window.dispatchEvent(new Event('hashchange'));
+    return;
+  }
+  window.location.hash = route;
+}
+
+type Role = 'ADMIN' | 'TEACHER' | 'STUDENT';
 
 type User = {
   id: number;
   username: string;
   full_name: string;
-  role: 'STUDENT' | 'TEACHER';
+  role: Role;
+  email?: string | null;
+  phone?: string | null;
+  avatar_url?: string | null;
+  must_change_password?: boolean;
+};
+
+type AccountStatus = 'ACTIVE' | 'LOCKED' | 'DELETED';
+
+type Account = {
+  id: number;
+  username: string;
+  full_name: string;
+  email: string | null;
+  phone: string | null;
+  avatar_url: string | null;
+  role: Role;
+  status: AccountStatus;
+  is_active: boolean;
+  must_change_password: boolean;
+  managed_by_teacher_id: number | null;
+  managed_by_teacher_name: string | null;
+  class_name: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+  last_password_changed_at: string | null;
+};
+
+type AccountList = {
+  items: Account[];
+  total: number;
+  limit: number;
+  offset: number;
+};
+
+type AuditLog = {
+  id: number;
+  actor_user_id: number | null;
+  target_user_id: number | null;
+  action: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  ip_address: string | null;
+  request_id: string | null;
+  created_at: string;
 };
 
 type Level = {
@@ -171,12 +243,34 @@ async function call<T>(path: string, method = 'GET', body?: unknown): Promise<T>
         continue;
       }
       if (!response.ok) {
-        const error = data as {detail?: string | {message?: string}; message?: string};
-        const detail = typeof error.detail === 'string' ? error.detail : error.detail?.message;
+        const error = data as {
+          detail?: string | {message?: string} | Array<{loc?: Array<string | number>; msg?: string}>;
+          message?: string;
+        };
+        const detail = typeof error.detail === 'string'
+          ? error.detail
+          : Array.isArray(error.detail)
+            ? error.detail
+              .map(item => `${item.loc?.slice(1).join('.') || 'Dữ liệu'}: ${item.msg || 'không hợp lệ'}`)
+              .join('\n')
+            : error.detail?.message;
         if (coldStartResponse) {
           throw new Error('Máy chủ đang khởi động hoặc tạm bận. Bạn vui lòng thử lại sau ít phút.');
         }
-        throw new Error(detail || error.message || 'Yêu cầu chưa hoàn tất. Bạn vui lòng thử lại.');
+        if (response.status === 401 && token) {
+          localStorage.removeItem('token');
+          window.dispatchEvent(new Event('auth-expired'));
+        }
+        const fallback = response.status === 401
+          ? 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.'
+          : response.status === 403
+            ? 'Bạn không có quyền thực hiện thao tác này.'
+            : response.status === 409
+              ? 'Dữ liệu xung đột với trạng thái hiện tại.'
+              : response.status === 422
+                ? 'Dữ liệu nhập chưa hợp lệ.'
+                : 'Yêu cầu chưa hoàn tất. Bạn vui lòng thử lại.';
+        throw new Error(detail || error.message || fallback);
       }
       return data as T;
     } catch (caught) {
@@ -359,8 +453,8 @@ function SiteFooter() {
     <footer className="site-footer">
       <span>© 2026 Python School · Bản demo giáo dục</span>
       <nav aria-label="Thông tin pháp lý">
-        <a href="/privacy">Quyền riêng tư</a>
-        <a href="/terms">Điều khoản sử dụng</a>
+        <a href={appHref('/privacy')}>Quyền riêng tư</a>
+        <a href={appHref('/terms')}>Điều khoản sử dụng</a>
       </nav>
     </footer>
   );
@@ -371,10 +465,10 @@ function LegalPage({page}: {page: 'privacy' | 'terms'}) {
   return (
     <>
       <header className="public-header">
-        <a className="brand" href="/">
+        <a className="brand" href={appHref('/')}>
           <span aria-hidden="true">🐍</span> Python School
         </a>
-        <a href="/">Về trang đăng nhập</a>
+        <a href={appHref('/')}>Về trang đăng nhập</a>
       </header>
       <main className="legal-page">
         <p className="eyebrow">THÔNG TIN PUBLIC DEMO</p>
@@ -450,55 +544,229 @@ function LegalPage({page}: {page: 'privacy' | 'terms'}) {
 
 function Header({
   user,
-  teacherView,
-  onTeacherView,
+  items = [],
+  activeView,
+  onNavigate,
 }: {
   user: User;
-  teacherView?: 'submissions' | 'sources';
-  onTeacherView?: (view: 'submissions' | 'sources') => void;
+  items?: Array<{id: string; label: string}>;
+  activeView?: string;
+  onNavigate?: (view: string) => void;
 }) {
+  const roleNames: Record<Role, string> = {
+    ADMIN: 'Quản trị viên',
+    TEACHER: 'Giáo viên',
+    STUDENT: 'Học sinh',
+  };
   return (
     <header className="site-header">
-      <a className="brand" href="/">
+      <a className="brand" href={appHref('/')}>
         <span aria-hidden="true">🐍</span> Python School
       </a>
-      {user.role === 'TEACHER' ? (
-        <nav aria-label="Điều hướng giáo viên">
+      <nav aria-label={`Điều hướng ${roleNames[user.role].toLowerCase()}`}>
+        {items.map(item => (
           <button
             type="button"
-            className={teacherView === 'submissions' ? 'nav-link active' : 'nav-link'}
-            onClick={() => onTeacherView?.('submissions')}
+            key={item.id}
+            className={activeView === item.id ? 'nav-link active' : 'nav-link'}
+            onClick={() => onNavigate?.(item.id)}
           >
-            Bài nộp
+            {item.label}
           </button>
-          <button
-            type="button"
-            className={teacherView === 'sources' ? 'nav-link active' : 'nav-link'}
-            onClick={() => onTeacherView?.('sources')}
-          >
-            Nguồn nội dung
-          </button>
-        </nav>
-      ) : (
-        <nav aria-label="Điều hướng học sinh">
-          <span className="nav-current">Khóa học</span>
-          <span>Tiến độ của em</span>
-        </nav>
-      )}
+        ))}
+      </nav>
       <div className="header-user">
-        <span className="user-name">{user.full_name}</span>
+        <span className="user-name">
+          {user.full_name}
+          <small>{roleNames[user.role]}</small>
+        </span>
         <button
           type="button"
           className="logout"
           onClick={() => {
             localStorage.removeItem('token');
-            window.location.assign('/');
+            window.location.assign(appHref('/'));
           }}
         >
           Đăng xuất
         </button>
       </div>
     </header>
+  );
+}
+
+type IdentityDraft = {
+  username: string;
+  full_name: string;
+  email: string;
+  phone: string;
+  avatar_url: string;
+};
+
+function identityDraft(account?: Account): IdentityDraft {
+  return {
+    username: account?.username || '',
+    full_name: account?.full_name || '',
+    email: account?.email || '',
+    phone: account?.phone || '',
+    avatar_url: account?.avatar_url || '',
+  };
+}
+
+function IdentityFields({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: IdentityDraft;
+  onChange: (value: IdentityDraft) => void;
+  disabled?: boolean;
+}) {
+  const field = (key: keyof IdentityDraft, next: string) => onChange({...value, [key]: next});
+  return (
+    <div className="account-form-grid">
+      <label>
+        Tên đăng nhập
+        <input
+          value={value.username}
+          onChange={event => field('username', event.target.value)}
+          disabled={disabled}
+          autoComplete="username"
+          required
+        />
+      </label>
+      <label>
+        Họ và tên
+        <input value={value.full_name} onChange={event => field('full_name', event.target.value)} disabled={disabled} required />
+      </label>
+      <label>
+        Email
+        <input type="email" value={value.email} onChange={event => field('email', event.target.value)} disabled={disabled} />
+      </label>
+      <label>
+        Số điện thoại
+        <input value={value.phone} onChange={event => field('phone', event.target.value)} disabled={disabled} />
+      </label>
+      <label className="field-wide">
+        Ảnh đại diện (URL HTTPS)
+        <input type="url" value={value.avatar_url} onChange={event => field('avatar_url', event.target.value)} disabled={disabled} />
+      </label>
+    </div>
+  );
+}
+
+function ProfilePage({
+  user,
+  onUserChange,
+}: {
+  user: User;
+  onUserChange: (user: User) => void;
+}) {
+  const editable = user.role !== 'STUDENT';
+  const [profile, setProfile] = useState<Account>();
+  const [draft, setDraft] = useState<IdentityDraft>(identityDraft());
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const [passwords, setPasswords] = useState({current_password: '', new_password: '', confirm_password: ''});
+
+  useEffect(() => {
+    setLoading(true);
+    call<Account>('/profile')
+      .then(data => {
+        setProfile(data);
+        setDraft(identityDraft(data));
+      })
+      .catch(caught => setError((caught as Error).message))
+      .finally(() => setLoading(false));
+  }, []);
+
+  if (loading) return <section className="container"><Spinner label="Đang tải hồ sơ..." /></section>;
+  if (!profile) return <section className="container"><Notice tone="error">{error || 'Không thể tải hồ sơ.'}</Notice></section>;
+
+  return (
+    <section className="container account-page">
+      <div className="page-heading">
+        <div><p className="eyebrow">TÀI KHOẢN CỦA TÔI</p><h1>Hồ sơ cá nhân</h1></div>
+        <span className={`role-pill role-${profile.role.toLowerCase()}`}>{profile.role}</span>
+      </div>
+      {profile.must_change_password && editable && (
+        <Notice tone="info">Mật khẩu đang là mật khẩu tạm. Hãy đổi mật khẩu trước khi tiếp tục sử dụng lâu dài.</Notice>
+      )}
+      {error && <Notice tone="error">{error}</Notice>}
+      {message && <Notice tone="success">{message}</Notice>}
+      <div className="profile-layout">
+        <form
+          className="panel account-panel"
+          onSubmit={async event => {
+            event.preventDefault();
+            if (!editable) return;
+            setBusy(true);
+            setError('');
+            setMessage('');
+            try {
+              const updated = await call<Account>('/profile', 'PATCH', {
+                username: draft.username.trim(),
+                full_name: draft.full_name.trim(),
+                email: draft.email.trim() || null,
+                phone: draft.phone.trim() || null,
+                avatar_url: draft.avatar_url.trim() || null,
+              });
+              setProfile(updated);
+              setDraft(identityDraft(updated));
+              onUserChange({...user, ...updated});
+              setMessage('Đã cập nhật hồ sơ.');
+            } catch (caught) {
+              setError((caught as Error).message);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <div className="panel-heading">
+            <div><h2>Thông tin cá nhân</h2><p>{editable ? 'Bạn có thể cập nhật các trường bên dưới.' : 'Học sinh chỉ có quyền xem hồ sơ.'}</p></div>
+          </div>
+          <IdentityFields value={draft} onChange={setDraft} disabled={!editable} />
+          <dl className="account-meta">
+            <div><dt>Trạng thái</dt><dd>{profile.status === 'ACTIVE' ? 'Đang hoạt động' : profile.status}</dd></div>
+            <div><dt>Lớp</dt><dd>{profile.class_name || 'Chưa gán lớp'}</dd></div>
+            <div><dt>Giáo viên phụ trách</dt><dd>{profile.managed_by_teacher_name || '—'}</dd></div>
+            <div><dt>Ngày tạo</dt><dd>{formatDate(profile.created_at, true)}</dd></div>
+          </dl>
+          {editable && <button type="submit" disabled={busy}>{busy ? 'Đang lưu...' : 'Lưu hồ sơ'}</button>}
+        </form>
+
+        {editable && (
+          <form
+            className="panel account-panel password-panel"
+            onSubmit={async event => {
+              event.preventDefault();
+              setBusy(true);
+              setError('');
+              setMessage('');
+              try {
+                await call('/profile/password', 'PATCH', passwords);
+                localStorage.removeItem('token');
+                window.location.assign(appHref('/'));
+              } catch (caught) {
+                setError((caught as Error).message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <h2>Đổi mật khẩu</h2>
+            <p>Mật khẩu mới cần 12–72 byte, có chữ hoa, chữ thường, số và ký tự đặc biệt.</p>
+            <label>Mật khẩu hiện tại<input type="password" autoComplete="current-password" value={passwords.current_password} onChange={event => setPasswords({...passwords, current_password: event.target.value})} required /></label>
+            <label>Mật khẩu mới<input type="password" autoComplete="new-password" minLength={12} value={passwords.new_password} onChange={event => setPasswords({...passwords, new_password: event.target.value})} required /></label>
+            <label>Xác nhận mật khẩu<input type="password" autoComplete="new-password" minLength={12} value={passwords.confirm_password} onChange={event => setPasswords({...passwords, confirm_password: event.target.value})} required /></label>
+            <button type="submit" disabled={busy}>{busy ? 'Đang đổi...' : 'Đổi mật khẩu'}</button>
+            <small>Đổi mật khẩu sẽ đăng xuất tất cả phiên đang mở.</small>
+          </form>
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -923,10 +1191,20 @@ function LessonPage({
       <div className="lesson-topbar">
         <button type="button" className="link back-link" onClick={onBack}>← Danh sách bài học</button>
         <nav aria-label="Mục lục bài học">
-          <a href="#theory">Lý thuyết</a>
-          <a href="#examples">Ví dụ</a>
-          <a href="#exercises">Bài tập</a>
-          <a href="#sources">Nguồn</a>
+          {[
+            ['theory', 'Lý thuyết'],
+            ['examples', 'Ví dụ'],
+            ['exercises', 'Bài tập'],
+            ['sources', 'Nguồn'],
+          ].map(([id, label]) => (
+            <button
+              type="button"
+              key={id}
+              onClick={() => document.getElementById(id)?.scrollIntoView({behavior: 'smooth', block: 'start'})}
+            >
+              {label}
+            </button>
+          ))}
         </nav>
       </div>
       <main className="lesson">
@@ -1019,7 +1297,9 @@ function LessonPage({
   );
 }
 
-function Student({user}: {user: User}) {
+function Student({user, onUserChange}: {user: User; onUserChange: (user: User) => void}) {
+  const routeView = (): 'course' | 'profile' => currentAppRoute() === '/profile' ? 'profile' : 'course';
+  const [view, setView] = useState<'course' | 'profile'>(routeView);
   const [dashboard, setDashboard] = useState<ApiRecord>();
   const [levels, setLevels] = useState<Level[]>([]);
   const [selected, setSelected] = useState<{level: Level; lessons: LessonListItem[]}>();
@@ -1040,6 +1320,20 @@ function Student({user}: {user: User}) {
       })
       .catch(caught => setError((caught as Error).message))
       .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    const listener = () => {
+      const route = currentAppRoute();
+      if (!['/', '/student', '/profile'].includes(route)) {
+        navigateApp('/student', true);
+        return;
+      }
+      setView(routeView());
+    };
+    listener();
+    window.addEventListener('hashchange', listener);
+    return () => window.removeEventListener('hashchange', listener);
   }, []);
 
   const chooseLevel = async (level: Level) => {
@@ -1079,10 +1373,22 @@ function Student({user}: {user: User}) {
     }
   };
 
-  if (lesson) {
+  const studentNav = [
+    {id: 'course', label: 'Khóa học'},
+    {id: 'profile', label: 'Hồ sơ'},
+  ];
+  const navigate = (next: string) => {
+    if (next !== 'course' && next !== 'profile') return;
+    setView(next);
+    if (next === 'profile') setLesson(undefined);
+    navigateApp(next === 'profile' ? '/profile' : '/student');
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  if (lesson && view === 'course') {
     return (
       <>
-        <Header user={user} />
+        <Header user={user} items={studentNav} activeView={view} onNavigate={navigate} />
         <LessonPage lesson={lesson} onBack={() => setLesson(undefined)} onReload={reloadLesson} />
       </>
     );
@@ -1090,7 +1396,9 @@ function Student({user}: {user: User}) {
 
   return (
     <main>
-      <Header user={user} />
+      <Header user={user} items={studentNav} activeView={view} onNavigate={navigate} />
+      {view === 'profile' ? <ProfilePage user={user} onUserChange={onUserChange} /> : (
+      <>
       <section className="hero">
         <p className="eyebrow">XIN CHÀO, {user.full_name.toUpperCase()}</p>
         <h1>{selected ? selected.level.title : 'Hôm nay mình học gì nhỉ?'}</h1>
@@ -1150,6 +1458,8 @@ function Student({user}: {user: User}) {
           </>
         )}
       </section>
+      </>
+      )}
     </main>
   );
 }
@@ -1515,10 +1825,241 @@ function ContentSources() {
   );
 }
 
-function Teacher({user}: {user: User}) {
-  const pathView = (): 'submissions' | 'sources' =>
-    window.location.pathname === '/teacher/content-sources' ? 'sources' : 'submissions';
-  const [view, setView] = useState<'submissions' | 'sources'>(pathView);
+const roleLabels: Record<Role, string> = {
+  ADMIN: 'Quản trị viên',
+  TEACHER: 'Giáo viên',
+  STUDENT: 'Học sinh',
+};
+
+const accountStatusLabels: Record<AccountStatus, string> = {
+  ACTIVE: 'Hoạt động',
+  LOCKED: 'Đã khóa',
+  DELETED: 'Đã xóa',
+};
+
+function PasswordResetForm({
+  title,
+  onCancel,
+  onSubmit,
+}: {
+  title: string;
+  onCancel: () => void;
+  onSubmit: (password: string, confirmation: string) => Promise<void>;
+}) {
+  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  return (
+    <form
+      className="inline-reset-form"
+      onSubmit={async event => {
+        event.preventDefault();
+        setBusy(true);
+        setError('');
+        try {
+          await onSubmit(password, confirmation);
+        } catch (caught) {
+          setError((caught as Error).message);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <h3>{title}</h3>
+      <p>Mật khẩu cần 12–72 byte, gồm chữ hoa, chữ thường, số và ký tự đặc biệt.</p>
+      <label>Mật khẩu mới<input type="password" minLength={12} value={password} onChange={event => setPassword(event.target.value)} required /></label>
+      <label>Xác nhận<input type="password" minLength={12} value={confirmation} onChange={event => setConfirmation(event.target.value)} required /></label>
+      {error && <Notice tone="error">{error}</Notice>}
+      <div className="form-actions">
+        <button type="button" className="button-secondary" onClick={onCancel}>Hủy</button>
+        <button type="submit" disabled={busy}>{busy ? 'Đang đặt lại...' : 'Đặt lại mật khẩu'}</button>
+      </div>
+    </form>
+  );
+}
+
+function TeacherStudents() {
+  const PAGE_SIZE = 20;
+  const [result, setResult] = useState<AccountList>({items: [], total: 0, limit: PAGE_SIZE, offset: 0});
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [selected, setSelected] = useState<Account>();
+  const [draft, setDraft] = useState<IdentityDraft>(identityDraft());
+  const [resetting, setResetting] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  const load = async (nextOffset = offset) => {
+    setLoading(true);
+    setError('');
+    try {
+      const params = new URLSearchParams({limit: String(PAGE_SIZE), offset: String(nextOffset)});
+      if (query) params.set('q', query);
+      setResult(await call<AccountList>(`/teachers/me/students?${params}`));
+    } catch (caught) {
+      setError((caught as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [offset, query]);
+
+  const selectStudent = (student: Account) => {
+    setSelected(student);
+    setDraft(identityDraft(student));
+    setResetting(false);
+    setError('');
+    setMessage('');
+  };
+
+  const updateSelected = async (updated: Account, success: string) => {
+    setSelected(updated);
+    setDraft(identityDraft(updated));
+    setMessage(success);
+    await load();
+  };
+
+  return (
+    <section className="container account-page">
+      <div className="page-heading">
+        <div><p className="eyebrow">PHẠM VI ĐƯỢC PHÂN CÔNG</p><h1>Học sinh của tôi</h1></div>
+        <p>Chỉ hiển thị học sinh đã được quản trị viên giao cho bạn.</p>
+      </div>
+      <form
+        className="account-toolbar"
+        onSubmit={event => {
+          event.preventDefault();
+          setOffset(0);
+          setQuery(search.trim());
+        }}
+      >
+        <label className="search-field"><span className="sr-only">Tìm học sinh</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Tên hoặc tên đăng nhập" /></label>
+        <button type="submit">Tìm kiếm</button>
+      </form>
+      {error && <Notice tone="error">{error}</Notice>}
+      {message && <Notice tone="success">{message}</Notice>}
+      <div className="account-workspace">
+        <div>
+          {loading ? <Spinner /> : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Học sinh</th><th>Lớp</th><th>Trạng thái</th><th><span className="sr-only">Thao tác</span></th></tr></thead>
+                <tbody>
+                  {result.items.map(student => (
+                    <tr key={student.id}>
+                      <td data-label="Học sinh"><b>{student.full_name}</b><small className="table-subtext">@{student.username}</small></td>
+                      <td data-label="Lớp">{student.class_name || 'Chưa gán'}</td>
+                      <td data-label="Trạng thái"><span className={`status-pill account-status-${student.status.toLowerCase()}`}>{accountStatusLabels[student.status]}</span></td>
+                      <td className="row-actions"><button type="button" className="button-small" onClick={() => selectStudent(student)}>Quản lý</button></td>
+                    </tr>
+                  ))}
+                  {!result.items.length && <tr><td colSpan={4} className="empty-cell">Không có học sinh phù hợp.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="pagination">
+            <button type="button" className="button-secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>← Trước</button>
+            <span>{result.total ? `${offset + 1}–${Math.min(offset + PAGE_SIZE, result.total)} / ${result.total}` : '0 kết quả'}</span>
+            <button type="button" className="button-secondary" disabled={offset + PAGE_SIZE >= result.total} onClick={() => setOffset(offset + PAGE_SIZE)}>Sau →</button>
+          </div>
+        </div>
+        {selected ? (
+          <aside className="account-drawer">
+            <div className="panel-heading">
+              <div><p className="eyebrow">HỌC SINH</p><h2>{selected.full_name}</h2></div>
+              <button type="button" className="icon-button" aria-label="Đóng" onClick={() => setSelected(undefined)}>×</button>
+            </div>
+            {resetting ? (
+              <PasswordResetForm
+                title={`Đặt lại mật khẩu cho ${selected.full_name}`}
+                onCancel={() => setResetting(false)}
+                onSubmit={async (new_password, confirm_password) => {
+                  await call(`/teachers/me/students/${selected.id}/password`, 'PATCH', {new_password, confirm_password});
+                  setResetting(false);
+                  setMessage('Đã đặt lại mật khẩu và thu hồi phiên đăng nhập cũ.');
+                }}
+              />
+            ) : (
+              <form
+                onSubmit={async event => {
+                  event.preventDefault();
+                  setBusy(true);
+                  setError('');
+                  setMessage('');
+                  try {
+                    const updated = await call<Account>(`/teachers/me/students/${selected.id}`, 'PATCH', {
+                      username: draft.username.trim(),
+                      full_name: draft.full_name.trim(),
+                      email: draft.email.trim() || null,
+                      phone: draft.phone.trim() || null,
+                      avatar_url: draft.avatar_url.trim() || null,
+                    });
+                    await updateSelected(updated, 'Đã cập nhật học sinh.');
+                  } catch (caught) {
+                    setError((caught as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                <IdentityFields value={draft} onChange={setDraft} />
+                <dl className="account-meta">
+                  <div><dt>Lớp</dt><dd>{selected.class_name || 'Chưa gán'}</dd></div>
+                  <div><dt>Trạng thái</dt><dd>{accountStatusLabels[selected.status]}</dd></div>
+                </dl>
+                <div className="form-actions">
+                  <button type="submit" disabled={busy}>{busy ? 'Đang lưu...' : 'Lưu thay đổi'}</button>
+                  <button type="button" className="button-secondary" onClick={() => setResetting(true)}>Đặt lại mật khẩu</button>
+                  <button
+                    type="button"
+                    className={selected.is_active ? 'button-danger' : 'button-secondary'}
+                    disabled={busy}
+                    onClick={async () => {
+                      if (!window.confirm(`${selected.is_active ? 'Khóa' : 'Mở khóa'} tài khoản ${selected.username}?`)) return;
+                      setBusy(true);
+                      setError('');
+                      try {
+                        const updated = await call<Account>(`/teachers/me/students/${selected.id}/status`, 'PATCH', {is_active: !selected.is_active});
+                        await updateSelected(updated, `Đã ${updated.is_active ? 'mở khóa' : 'khóa'} tài khoản.`);
+                      } catch (caught) {
+                        setError((caught as Error).message);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    {selected.is_active ? 'Khóa tài khoản' : 'Mở khóa'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </aside>
+        ) : (
+          <aside className="account-drawer empty-drawer"><span aria-hidden="true">👥</span><p>Chọn một học sinh để xem và quản lý.</p></aside>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function Teacher({user, onUserChange}: {user: User; onUserChange: (user: User) => void}) {
+  type TeacherView = 'submissions' | 'sources' | 'students' | 'profile';
+  const pathView = (): TeacherView => {
+    const route = currentAppRoute();
+    if (route === '/teacher/content-sources') return 'sources';
+    if (route === '/teacher/students') return 'students';
+    if (route === '/profile') return 'profile';
+    return 'submissions';
+  };
+  const [view, setView] = useState<TeacherView>(pathView);
   const [dashboard, setDashboard] = useState<ApiRecord>();
   const [submissions, setSubmissions] = useState<ApiRecord[]>([]);
   const [selected, setSelected] = useState<ApiRecord>();
@@ -1547,14 +2088,30 @@ function Teacher({user}: {user: User}) {
   }, []);
 
   useEffect(() => {
-    const listener = () => setView(pathView());
-    window.addEventListener('popstate', listener);
-    return () => window.removeEventListener('popstate', listener);
+    const listener = () => {
+      const route = currentAppRoute();
+      if (!['/', '/teacher', '/teacher/content-sources', '/teacher/students', '/profile'].includes(route)) {
+        navigateApp('/teacher', true);
+        return;
+      }
+      setView(pathView());
+    };
+    listener();
+    window.addEventListener('hashchange', listener);
+    return () => window.removeEventListener('hashchange', listener);
   }, []);
 
-  const navigate = (next: 'submissions' | 'sources') => {
-    const path = next === 'sources' ? '/teacher/content-sources' : '/teacher';
-    window.history.pushState({}, '', path);
+  const navigate = (raw: string) => {
+    if (!['submissions', 'sources', 'students', 'profile'].includes(raw)) return;
+    const next = raw as TeacherView;
+    const paths: Record<TeacherView, string> = {
+      submissions: '/teacher',
+      sources: '/teacher/content-sources',
+      students: '/teacher/students',
+      profile: '/profile',
+    };
+    const path = paths[next];
+    navigateApp(path);
     setView(next);
     setSelected(undefined);
     window.scrollTo({top: 0, behavior: 'smooth'});
@@ -1563,7 +2120,17 @@ function Teacher({user}: {user: User}) {
   if (selected) {
     return (
       <>
-        <Header user={user} teacherView={view} onTeacherView={navigate} />
+        <Header
+          user={user}
+          items={[
+            {id: 'submissions', label: 'Bài nộp'},
+            {id: 'students', label: 'Học sinh'},
+            {id: 'sources', label: 'Nguồn nội dung'},
+            {id: 'profile', label: 'Hồ sơ'},
+          ]}
+          activeView={view}
+          onNavigate={navigate}
+        />
         <main className="teacher grade-page">
           <button type="button" className="link back-link" onClick={() => setSelected(undefined)}>← Danh sách bài nộp</button>
           <p className="eyebrow">CHẤM BÀI</p>
@@ -1589,8 +2156,20 @@ function Teacher({user}: {user: User}) {
 
   return (
     <main>
-      <Header user={user} teacherView={view} onTeacherView={navigate} />
-      {view === 'sources' ? <ContentSources /> : (
+      <Header
+        user={user}
+        items={[
+          {id: 'submissions', label: 'Bài nộp'},
+          {id: 'students', label: 'Học sinh'},
+          {id: 'sources', label: 'Nguồn nội dung'},
+          {id: 'profile', label: 'Hồ sơ'},
+        ]}
+        activeView={view}
+        onNavigate={navigate}
+      />
+      {view === 'sources' ? <ContentSources /> : view === 'students' ? <TeacherStudents /> : view === 'profile' ? (
+        <ProfilePage user={user} onUserChange={onUserChange} />
+      ) : (
         <>
           <section className="hero teacher-hero">
             <p className="eyebrow">BẢNG ĐIỀU KHIỂN GIÁO VIÊN</p>
@@ -1640,16 +2219,468 @@ function Teacher({user}: {user: User}) {
   );
 }
 
+function AdminAccountForm({
+  account,
+  teachers,
+  lockRole = false,
+  onCancel,
+  onSaved,
+}: {
+  account?: Account;
+  teachers: Account[];
+  lockRole?: boolean;
+  onCancel: () => void;
+  onSaved: (account: Account, message: string) => Promise<void>;
+}) {
+  const creating = !account;
+  const [identity, setIdentity] = useState<IdentityDraft>(identityDraft(account));
+  const [role, setRole] = useState<Role>(account?.role || 'STUDENT');
+  const [teacherId, setTeacherId] = useState(account?.managed_by_teacher_id ? String(account.managed_by_teacher_id) : '');
+  const [className, setClassName] = useState(account?.class_name || '');
+  const [isActive, setIsActive] = useState(account?.is_active ?? true);
+  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  return (
+    <form
+      className="account-drawer"
+      onSubmit={async event => {
+        event.preventDefault();
+        setBusy(true);
+        setError('');
+        const identityPayload = {
+          username: identity.username.trim(),
+          full_name: identity.full_name.trim(),
+          email: identity.email.trim() || null,
+          phone: identity.phone.trim() || null,
+          avatar_url: identity.avatar_url.trim() || null,
+        };
+        try {
+          const saved = creating
+            ? await call<Account>('/accounts', 'POST', {
+              ...identityPayload,
+              role,
+              ...(role === 'STUDENT' ? {
+                managed_by_teacher_id: teacherId ? Number(teacherId) : null,
+                class_name: className.trim() || null,
+              } : {}),
+              password,
+              confirm_password: confirmation,
+              is_active: isActive,
+            })
+            : await call<Account>(`/accounts/${account.id}`, 'PATCH', {
+              ...identityPayload,
+              ...(role !== account.role ? {role} : {}),
+              ...(role === 'STUDENT' ? {
+                managed_by_teacher_id: teacherId ? Number(teacherId) : null,
+                class_name: className.trim() || null,
+              } : {}),
+            });
+          await onSaved(saved, creating ? 'Đã tạo tài khoản.' : 'Đã cập nhật tài khoản.');
+        } catch (caught) {
+          setError((caught as Error).message);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <div className="panel-heading">
+        <div><p className="eyebrow">{creating ? 'TẠO MỚI' : 'CHỈNH SỬA'}</p><h2>{creating ? 'Tài khoản mới' : account.full_name}</h2></div>
+        <button type="button" className="icon-button" aria-label="Đóng" onClick={onCancel}>×</button>
+      </div>
+      <IdentityFields value={identity} onChange={setIdentity} />
+      <div className="account-form-grid">
+        <label>
+          Vai trò
+          <select value={role} onChange={event => setRole(event.target.value as Role)} disabled={lockRole}>
+            <option value="STUDENT">Học sinh</option>
+            <option value="TEACHER">Giáo viên</option>
+            <option value="ADMIN">Quản trị viên</option>
+          </select>
+        </label>
+        {role === 'STUDENT' && (
+          <>
+            <label>
+              Giáo viên phụ trách
+              <select
+                value={teacherId}
+                onChange={event => {
+                  setTeacherId(event.target.value);
+                  if (!event.target.value) setClassName('');
+                }}
+              >
+                <option value="">Chưa phân công</option>
+                {teachers.map(teacher => <option key={teacher.id} value={teacher.id}>{teacher.full_name} (@{teacher.username})</option>)}
+              </select>
+            </label>
+            <label>
+              Lớp
+              <input value={className} onChange={event => setClassName(event.target.value)} disabled={!teacherId} placeholder="Ví dụ: 8A1" />
+            </label>
+          </>
+        )}
+        {creating && (
+          <>
+            <label>
+              Mật khẩu ban đầu
+              <input type="password" minLength={12} value={password} onChange={event => setPassword(event.target.value)} required />
+            </label>
+            <label>
+              Xác nhận mật khẩu
+              <input type="password" minLength={12} value={confirmation} onChange={event => setConfirmation(event.target.value)} required />
+            </label>
+            <label className="checkbox-label">
+              <input type="checkbox" checked={isActive} onChange={event => setIsActive(event.target.checked)} />
+              Kích hoạt ngay
+            </label>
+          </>
+        )}
+      </div>
+      {account && (
+        <dl className="account-meta">
+          <div><dt>Trạng thái</dt><dd>{accountStatusLabels[account.status]}</dd></div>
+          <div><dt>Ngày tạo</dt><dd>{formatDate(account.created_at, true)}</dd></div>
+        </dl>
+      )}
+      {error && <Notice tone="error">{error}</Notice>}
+      <div className="form-actions">
+        <button type="button" className="button-secondary" onClick={onCancel}>Hủy</button>
+        <button type="submit" disabled={busy}>{busy ? 'Đang lưu...' : creating ? 'Tạo tài khoản' : 'Lưu thay đổi'}</button>
+      </div>
+    </form>
+  );
+}
+
+function AdminAccounts({currentUser}: {currentUser: User}) {
+  const PAGE_SIZE = 20;
+  const [result, setResult] = useState<AccountList>({items: [], total: 0, limit: PAGE_SIZE, offset: 0});
+  const [teachers, setTeachers] = useState<Account[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [filters, setFilters] = useState({q: '', role: '', status: '', class_name: ''});
+  const [applied, setApplied] = useState(filters);
+  const [editing, setEditing] = useState<Account | 'new'>();
+  const [passwordTarget, setPasswordTarget] = useState<Account>();
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<number>();
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const params = new URLSearchParams({limit: String(PAGE_SIZE), offset: String(offset)});
+      Object.entries(applied).forEach(([key, value]) => {
+        if (value) params.set(key, value);
+      });
+      const teacherParams = new URLSearchParams({role: 'TEACHER', status: 'ACTIVE', limit: '100', offset: '0'});
+      const [accounts, teacherResult] = await Promise.all([
+        call<AccountList>(`/accounts?${params}`),
+        call<AccountList>(`/accounts?${teacherParams}`),
+      ]);
+      setResult(accounts);
+      setTeachers(teacherResult.items);
+    } catch (caught) {
+      setError((caught as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, [offset, applied]);
+
+  const afterMutation = async (account: Account, success: string) => {
+    setEditing(account.status === 'DELETED' ? undefined : account);
+    setPasswordTarget(undefined);
+    setMessage(success);
+    setError('');
+    await load();
+  };
+
+  return (
+    <section className="container account-page admin-accounts">
+      <div className="page-heading">
+        <div><p className="eyebrow">QUẢN TRỊ HỆ THỐNG</p><h1>Quản lý tài khoản</h1></div>
+        <button type="button" onClick={() => { setEditing('new'); setPasswordTarget(undefined); }}>+ Tạo tài khoản</button>
+      </div>
+      <form
+        className="account-toolbar account-filters"
+        onSubmit={event => {
+          event.preventDefault();
+          setOffset(0);
+          setApplied({...filters});
+        }}
+      >
+        <label><span>Tìm kiếm</span><input value={filters.q} onChange={event => setFilters({...filters, q: event.target.value})} placeholder="Tên hoặc tên đăng nhập" /></label>
+        <label><span>Vai trò</span><select value={filters.role} onChange={event => setFilters({...filters, role: event.target.value})}><option value="">Tất cả</option><option value="ADMIN">Admin</option><option value="TEACHER">Giáo viên</option><option value="STUDENT">Học sinh</option></select></label>
+        <label><span>Trạng thái</span><select value={filters.status} onChange={event => setFilters({...filters, status: event.target.value})}><option value="">Chưa xóa</option><option value="ACTIVE">Hoạt động</option><option value="LOCKED">Đã khóa</option><option value="DELETED">Đã xóa</option></select></label>
+        <label><span>Lớp</span><input value={filters.class_name} onChange={event => setFilters({...filters, class_name: event.target.value})} placeholder="Tên lớp" /></label>
+        <button type="submit">Áp dụng</button>
+      </form>
+      {error && <Notice tone="error">{error}</Notice>}
+      {message && <Notice tone="success">{message}</Notice>}
+      <div className="account-workspace">
+        <div>
+          {loading ? <Spinner /> : (
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Tài khoản</th><th>Vai trò</th><th>Phân công</th><th>Trạng thái</th><th><span className="sr-only">Thao tác</span></th></tr></thead>
+                <tbody>
+                  {result.items.map(account => (
+                    <tr key={account.id}>
+                      <td data-label="Tài khoản"><b>{account.full_name}</b><small className="table-subtext">@{account.username}{account.email ? ` · ${account.email}` : ''}</small></td>
+                      <td data-label="Vai trò"><span className={`role-pill role-${account.role.toLowerCase()}`}>{roleLabels[account.role]}</span></td>
+                      <td data-label="Phân công">{account.role === 'STUDENT' ? `${account.class_name || 'Chưa có lớp'}${account.managed_by_teacher_name ? ` · ${account.managed_by_teacher_name}` : ''}` : '—'}</td>
+                      <td data-label="Trạng thái"><span className={`status-pill account-status-${account.status.toLowerCase()}`}>{accountStatusLabels[account.status]}</span></td>
+                      <td className="row-actions">
+                        <button type="button" className="button-small" disabled={account.status === 'DELETED'} onClick={() => { setEditing(account); setPasswordTarget(undefined); }}>Sửa</button>
+                        {account.status !== 'DELETED' && (
+                          <button
+                            type="button"
+                            className="button-small button-secondary"
+                            disabled={account.id === currentUser.id}
+                            title={account.id === currentUser.id ? 'Hãy đổi mật khẩu của bạn trong trang Hồ sơ' : undefined}
+                            onClick={() => { setPasswordTarget(account); setEditing(undefined); }}
+                          >
+                            Mật khẩu
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {!result.items.length && <tr><td colSpan={5} className="empty-cell">Không tìm thấy tài khoản phù hợp.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="pagination">
+            <button type="button" className="button-secondary" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>← Trước</button>
+            <span>{result.total ? `${offset + 1}–${Math.min(offset + PAGE_SIZE, result.total)} / ${result.total}` : '0 kết quả'}</span>
+            <button type="button" className="button-secondary" disabled={offset + PAGE_SIZE >= result.total} onClick={() => setOffset(offset + PAGE_SIZE)}>Sau →</button>
+          </div>
+        </div>
+        {editing ? (
+          <AdminAccountForm
+            key={editing === 'new' ? 'new' : editing.id}
+            account={editing === 'new' ? undefined : editing}
+            teachers={teachers}
+            lockRole={editing !== 'new' && editing.id === currentUser.id}
+            onCancel={() => setEditing(undefined)}
+            onSaved={afterMutation}
+          />
+        ) : passwordTarget ? (
+          <aside className="account-drawer">
+            <PasswordResetForm
+              title={`Đặt lại mật khẩu cho ${passwordTarget.full_name}`}
+              onCancel={() => setPasswordTarget(undefined)}
+              onSubmit={async (new_password, confirm_password) => {
+                await call(`/accounts/${passwordTarget.id}/password`, 'PATCH', {new_password, confirm_password});
+                setPasswordTarget(undefined);
+                setMessage('Đã đặt lại mật khẩu và thu hồi các phiên cũ.');
+              }}
+            />
+          </aside>
+        ) : (
+          <aside className="account-drawer empty-drawer">
+            <span aria-hidden="true">🛡️</span>
+            <p>Chọn tài khoản để quản lý.</p>
+          </aside>
+        )}
+      </div>
+      {editing && editing !== 'new' && (
+        <section className="danger-zone">
+          <div><h2>Trạng thái tài khoản</h2><p>Khóa hoặc xóa sẽ thu hồi ngay các phiên đăng nhập hiện tại.</p></div>
+          <div className="form-actions">
+            <button
+              type="button"
+              className={editing.is_active ? 'button-warning' : 'button-secondary'}
+              disabled={busyId === editing.id || editing.id === currentUser.id}
+              title={editing.id === currentUser.id ? 'Không thể tự khóa tài khoản đang dùng' : undefined}
+              onClick={async () => {
+                if (!window.confirm(`${editing.is_active ? 'Khóa' : 'Mở khóa'} tài khoản @${editing.username}?`)) return;
+                setBusyId(editing.id);
+                setError('');
+                try {
+                  const updated = await call<Account>(`/accounts/${editing.id}/status`, 'PATCH', {is_active: !editing.is_active});
+                  await afterMutation(updated, `Đã ${updated.is_active ? 'mở khóa' : 'khóa'} tài khoản.`);
+                } catch (caught) {
+                  setError((caught as Error).message);
+                } finally {
+                  setBusyId(undefined);
+                }
+              }}
+            >
+              {editing.is_active ? 'Khóa tài khoản' : 'Mở khóa'}
+            </button>
+            <button
+              type="button"
+              className="button-danger"
+              disabled={busyId === editing.id || editing.id === currentUser.id}
+              title={editing.id === currentUser.id ? 'Không thể tự xóa tài khoản đang dùng' : undefined}
+              onClick={async () => {
+                if (!window.confirm(`Xóa mềm tài khoản @${editing.username}? Tài khoản sẽ không thể đăng nhập.`)) return;
+                setBusyId(editing.id);
+                setError('');
+                try {
+                  const deleted = await call<Account>(`/accounts/${editing.id}`, 'DELETE');
+                  await afterMutation(deleted, 'Đã xóa mềm tài khoản.');
+                } catch (caught) {
+                  setError((caught as Error).message);
+                } finally {
+                  setBusyId(undefined);
+                }
+              }}
+            >
+              Xóa tài khoản
+            </button>
+          </div>
+        </section>
+      )}
+    </section>
+  );
+}
+
+function AuditLogPage() {
+  const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [action, setAction] = useState('');
+  const [target, setTarget] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const load = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const params = new URLSearchParams({limit: '100', offset: '0'});
+      if (action.trim()) params.set('action', action.trim());
+      if (target) params.set('target_user_id', target);
+      setLogs(await call<AuditLog[]>(`/accounts/audit-logs?${params}`));
+    } catch (caught) {
+      setError((caught as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  return (
+    <section className="container account-page">
+      <div className="page-heading">
+        <div><p className="eyebrow">AN TOÀN HỆ THỐNG</p><h1>Nhật ký tài khoản</h1></div>
+        <p>Ghi nhận các thay đổi nhạy cảm; không lưu mật khẩu.</p>
+      </div>
+      <form className="account-toolbar" onSubmit={event => { event.preventDefault(); load(); }}>
+        <label><span>Hành động</span><input value={action} onChange={event => setAction(event.target.value)} placeholder="Ví dụ: ACCOUNT_UPDATED" /></label>
+        <label><span>ID tài khoản đích</span><input type="number" min="1" value={target} onChange={event => setTarget(event.target.value)} /></label>
+        <button type="submit">Lọc nhật ký</button>
+      </form>
+      {error && <Notice tone="error">{error}</Notice>}
+      {loading ? <Spinner /> : (
+        <div className="audit-list">
+          {logs.map(log => (
+            <details key={log.id} className="audit-entry">
+              <summary>
+                <span className="audit-action">{log.action}</span>
+                <span>Người thực hiện #{log.actor_user_id || 'Hệ thống'} → tài khoản #{log.target_user_id || '—'}</span>
+                <time>{formatDate(log.created_at, true)}</time>
+              </summary>
+              <div className="audit-details">
+                <div><h3>Trước</h3><pre>{JSON.stringify(log.before, null, 2) || '—'}</pre></div>
+                <div><h3>Sau</h3><pre>{JSON.stringify(log.after, null, 2) || '—'}</pre></div>
+                <p>Request ID: {log.request_id || '—'} · IP: {log.ip_address || '—'}</p>
+              </div>
+            </details>
+          ))}
+          {!logs.length && <div className="empty-drawer"><p>Chưa có nhật ký phù hợp.</p></div>}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Admin({user, onUserChange}: {user: User; onUserChange: (user: User) => void}) {
+  type AdminView = 'accounts' | 'audit' | 'profile';
+  const routeView = (): AdminView => currentAppRoute() === '/admin/audit'
+    ? 'audit'
+    : currentAppRoute() === '/profile'
+      ? 'profile'
+      : 'accounts';
+  const [view, setView] = useState<AdminView>(routeView);
+
+  useEffect(() => {
+    const listener = () => {
+      const route = currentAppRoute();
+      if (!['/', '/admin/accounts', '/admin/audit', '/profile'].includes(route)) {
+        navigateApp('/admin/accounts', true);
+        return;
+      }
+      setView(routeView());
+    };
+    listener();
+    window.addEventListener('hashchange', listener);
+    return () => window.removeEventListener('hashchange', listener);
+  }, []);
+
+  const navigate = (raw: string) => {
+    if (!['accounts', 'audit', 'profile'].includes(raw)) return;
+    const next = raw as AdminView;
+    const paths: Record<AdminView, string> = {accounts: '/admin/accounts', audit: '/admin/audit', profile: '/profile'};
+    navigateApp(paths[next]);
+    setView(next);
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  };
+
+  return (
+    <main>
+      <Header
+        user={user}
+        items={[
+          {id: 'accounts', label: 'Tài khoản'},
+          {id: 'audit', label: 'Nhật ký'},
+          {id: 'profile', label: 'Hồ sơ'},
+        ]}
+        activeView={view}
+        onNavigate={navigate}
+      />
+      {view === 'accounts'
+        ? <AdminAccounts currentUser={user} />
+        : view === 'audit'
+          ? <AuditLogPage />
+          : <ProfilePage user={user} onUserChange={onUserChange} />}
+    </main>
+  );
+}
+
+function RoleApplication({user, onUserChange}: {user: User; onUserChange: (user: User) => void}) {
+  switch (user.role) {
+    case 'ADMIN':
+      return <Admin user={user} onUserChange={onUserChange} />;
+    case 'TEACHER':
+      return <Teacher user={user} onUserChange={onUserChange} />;
+    case 'STUDENT':
+      return <Student user={user} onUserChange={onUserChange} />;
+    default:
+      return (
+        <main className="app-loading">
+          <Notice tone="error">Vai trò tài khoản không được hỗ trợ. Vui lòng liên hệ quản trị viên.</Notice>
+        </main>
+      );
+  }
+}
+
 function App() {
   const [user, setUser] = useState<User | null>(null);
   const [checking, setChecking] = useState(Boolean(localStorage.getItem('token')));
-  const publicPage = window.location.pathname.replace(/\/+$/, '') || '/';
+  const [publicPage, setPublicPage] = useState(currentAppRoute);
 
   useEffect(() => {
-    if (publicPage === '/privacy' || publicPage === '/terms') {
-      setChecking(false);
-      return;
-    }
     if (!localStorage.getItem('token')) {
       setChecking(false);
       return;
@@ -1658,7 +2689,19 @@ function App() {
       .then(setUser)
       .catch(() => localStorage.removeItem('token'))
       .finally(() => setChecking(false));
-  }, [publicPage]);
+  }, []);
+
+  useEffect(() => {
+    const listener = () => setPublicPage(currentAppRoute());
+    window.addEventListener('hashchange', listener);
+    return () => window.removeEventListener('hashchange', listener);
+  }, []);
+
+  useEffect(() => {
+    const expired = () => setUser(null);
+    window.addEventListener('auth-expired', expired);
+    return () => window.removeEventListener('auth-expired', expired);
+  }, []);
 
   if (publicPage === '/privacy' || publicPage === '/terms') {
     return (
@@ -1674,7 +2717,7 @@ function App() {
       {checking
         ? <main className="app-loading"><Spinner label="Đang mở lớp học..." /></main>
         : user
-          ? user.role === 'TEACHER' ? <Teacher user={user} /> : <Student user={user} />
+          ? <RoleApplication user={user} onUserChange={setUser} />
           : <Login onLogin={setUser} />}
       <SiteFooter />
     </>

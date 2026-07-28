@@ -3,11 +3,19 @@ import os
 
 from sqlalchemy import engine_from_config, pool
 
-from app.database import normalize_database_url
+from app.database import IS_NEON_POOLER, normalize_database_url
 from app.models import Base
 
 
 config = context.config
+if (
+    os.getenv("ENVIRONMENT", "development").strip().lower() == "production"
+    and IS_NEON_POOLER
+):
+    raise RuntimeError(
+        "Production migration requires the Neon direct endpoint; "
+        "the '-pooler' hostname is not supported."
+    )
 if os.getenv("DATABASE_URL"):
     config.set_main_option(
         "sqlalchemy.url",
